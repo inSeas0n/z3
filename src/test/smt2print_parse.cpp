@@ -16,10 +16,12 @@ Copyright (c) 2015 Microsoft Corporation
 #include "ast/reg_decl_plugins.h"
 #include "cmd_context/cmd_context.h"
 #include "parsers/smt2/smt2parser.h"
+#include "parsers/smt2/smt2scanner.h"
 #include "util/debug.h"
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <sstream>
 
 void test_print(Z3_context ctx, Z3_ast_vector av) {
@@ -796,7 +798,163 @@ static void test_solver_proof_log_printer() {
     VERIFY(chk_resp.find("(error") == std::string::npos);
 }
 
+static rational ref_parse_decimal(std::string const & s, bool & is_float) {
+    rational r(0), q(1);
+    is_float = false;
+    for (char c : s) {
+        if ('0' <= c && c <= '9') {
+            r = rational(10) * r + rational(c - '0');
+            if (is_float)
+                q *= rational(10);
+        }
+        else if (c == '.') {
+            if (is_float)
+                break;
+            is_float = true;
+        }
+        else {
+            break;
+        }
+    }
+    if (is_float)
+        r /= q;
+    return r;
+}
+
+static rational ref_parse_hex(std::string const & hex) {
+    rational r(0);
+    for (char c : hex) {
+        int v = ('0' <= c && c <= '9') ? (c - '0') :
+                ('a' <= c && c <= 'f') ? (10 + (c - 'a')) : (10 + (c - 'A'));
+        r *= rational(16);
+        r += rational(v);
+    }
+    return r;
+}
+
+static rational ref_parse_bin(std::string const & bin) {
+    rational r(0);
+    for (char c : bin) {
+        r *= rational(2);
+        r += rational(c - '0');
+    }
+    return r;
+}
+
+static void test_smt2_scanner_literals() {
+    cmd_context cmd(false);
+
+    // 1. Decimal integer & float scanning differential tests.
+    std::vector<std::string> dec_cases = {
+        "0", "1", "9", "42", "000000000000000000005",
+        "2147483647", "2147483648", "999999999999999999",
+        "1000000000000000000", "18446744073709551615", "18446744073709551616",
+        "0.0", "0.000", "1.", "1.0", "1.000000000000000000000",
+        "0.000000000000000000005", "1.000000000000000000005",
+        "123456789012345678.0000000005", "1234567890123456789.0000000000005",
+        "999999999999999999.999999999999999999"
+    };
+    std::mt19937 rng(2026);
+    for (unsigned len : {5u, 9u, 17u, 18u, 19u, 27u, 50u, 200u, 700u}) {
+        std::string s(len, '0');
+        for (unsigned i = 0; i < len; ++i)
+            s[i] = static_cast<char>('0' + (rng() % 10));
+        s[0] = static_cast<char>('1' + (rng() % 9));
+        dec_cases.push_back(s);
+        if (len <= 200) {
+            std::string f = s + ".";
+            for (unsigned i = 0; i < len; ++i)
+                f.push_back(static_cast<char>('0' + (rng() % 10)));
+            dec_cases.push_back(f);
+        }
+    }
+    for (std::string const & lit : dec_cases) {
+        std::string input = lit + " )";
+        std::istringstream is(input);
+        smt2::scanner sc(cmd, is, false);
+        smt2::scanner::token tok = sc.scan();
+        bool expected_float = false;
+        rational expected = ref_parse_decimal(lit, expected_float);
+        ENSURE(tok == (expected_float ? smt2::scanner::FLOAT_TOKEN : smt2::scanner::INT_TOKEN));
+        ENSURE(sc.get_number() == expected);
+        ENSURE(sc.scan() == smt2::scanner::RIGHT_PAREN);
+    }
+    // Double dot stops before second dot ("1.2.3" -> FLOAT 1.2, then SYMBOL ".3").
+    {
+        std::istringstream is("1.2.3");
+        smt2::scanner sc(cmd, is, false);
+        ENSURE(sc.scan() == smt2::scanner::FLOAT_TOKEN);
+        ENSURE(sc.get_number() == rational(12, 10));
+        ENSURE(sc.scan() == smt2::scanner::SYMBOL_TOKEN);
+        ENSURE(sc.get_id() == symbol(".3"));
+    }
+
+    // 2. Hex (#x) bit-vector literals across widths 4..1024 bits.
+    char const * hex_digits = "0123456789abcdefABCDEF";
+    std::vector<unsigned> hex_nibbles = {
+        1, 2, 4, 7, 8, 9, 15, 16, 17, 18, 24, 31, 32, 33, 63, 64, 65, 128, 256
+    };
+    for (unsigned n : hex_nibbles) {
+        for (int kind = 0; kind < 4; ++kind) {
+            std::string hex;
+            hex.reserve(n);
+            for (unsigned i = 0; i < n; ++i) {
+                if (kind == 0) hex.push_back('0');
+                else if (kind == 1) hex.push_back('F');
+                else if (kind == 2) hex.push_back((i == 0 || i + 1 == n) ? '1' : '0');
+                else hex.push_back(hex_digits[rng() % 22]);
+            }
+            std::string input = "#x" + hex + " )";
+            std::istringstream is(input);
+            smt2::scanner sc(cmd, is, false);
+            ENSURE(sc.scan() == smt2::scanner::BV_TOKEN);
+            ENSURE(sc.get_bv_size() == n * 4);
+            ENSURE(sc.get_number() == ref_parse_hex(hex));
+            ENSURE(sc.scan() == smt2::scanner::RIGHT_PAREN);
+        }
+    }
+
+    // 3. Binary (#b) bit-vector literals across widths 1..1024 bits.
+    std::vector<unsigned> bin_widths = {
+        1, 2, 7, 8, 31, 32, 33, 63, 64, 65, 66, 95, 96, 97, 127, 128, 129, 255, 256, 257, 513, 1024
+    };
+    for (unsigned w : bin_widths) {
+        for (int kind = 0; kind < 4; ++kind) {
+            std::string bin;
+            bin.reserve(w);
+            for (unsigned i = 0; i < w; ++i) {
+                if (kind == 0) bin.push_back('0');
+                else if (kind == 1) bin.push_back('1');
+                else if (kind == 2) bin.push_back((i == 0 || i + 1 == w) ? '1' : '0');
+                else bin.push_back(static_cast<char>('0' + (rng() & 1u)));
+            }
+            std::string input = "#b" + bin + " )";
+            std::istringstream is(input);
+            smt2::scanner sc(cmd, is, false);
+            ENSURE(sc.scan() == smt2::scanner::BV_TOKEN);
+            ENSURE(sc.get_bv_size() == w);
+            ENSURE(sc.get_number() == ref_parse_bin(bin));
+            ENSURE(sc.scan() == smt2::scanner::RIGHT_PAREN);
+        }
+    }
+
+    // 4. Empty #x / #b error handling.
+    for (char const * bad : { "#x ", "#x)", "#x", "#b ", "#b2", "#b" }) {
+        std::istringstream is(bad);
+        smt2::scanner sc(cmd, is, false);
+        bool caught = false;
+        try {
+            sc.scan();
+        }
+        catch (smt2::scanner_exception const & ex) {
+            caught = std::string(ex.what()).find("invalid empty bit-vector literal") != std::string::npos;
+        }
+        ENSURE(caught);
+    }
+}
+
 void tst_smt2print_parse() {
+    test_smt2_scanner_literals();
     test_duplicate_declaration_option();
     test_quoted_symbol_printing();
     test_binary_concat_printing();

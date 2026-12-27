@@ -20,7 +20,11 @@ Revision History:
 #include "util/mpq.h"
 #include "util/rational.h"
 #include "util/timeit.h"
+#include "util/z3_exception.h"
 #include <iostream>
+#include <random>
+#include <string>
+#include <vector>
 
 static void tst0() {
     synch_mpq_manager m;
@@ -264,11 +268,190 @@ static void tst_fused_addmul() {
     }
 }
 
+template<bool SYNCH>
+static void mpq_set_str_reference(mpq_manager<SYNCH> & m, mpq & a, char const * val) {
+    m.reset(a);
+    _scoped_numeral<mpz_manager<SYNCH>> _zten(m);
+    _scoped_numeral<mpz_manager<SYNCH>> tmp(m);
+    _scoped_numeral<mpz_manager<SYNCH>> num(m), den(m), tmp2(m);
+    m.set(_zten, 10);
+    m.set(num, 0);
+    m.set(den, 1);
+    char const * str = val;
+    bool sign = false;
+    while (str[0] == ' ') ++str;
+    if (str[0] == '-')
+        sign = true;
+    while (str[0] && (str[0] != '/') && (str[0] != '.') && (str[0] != 'e') && (str[0] != 'E')) {
+        if ('0' <= str[0] && str[0] <= '9') {
+            m.mul(num, _zten, tmp);
+            m.add(tmp, m.mk_z(str[0] - '0'), num);
+        }
+        ++str;
+    }
+    if (str[0] == '/' || str[0] == '.' || str[0] == 'e' || str[0] == 'E') {
+        bool is_rat = str[0] == '/';
+        m.set(tmp2, 1);
+        bool has_den = false;
+        if (str[0] == '/' || str[0] == '.') {
+            has_den = true;
+            ++str;
+            m.set(den, 0);
+            while (str[0] && (str[0] != 'e') && (str[0] != 'E')) {
+                if ('0' <= str[0] && str[0] <= '9') {
+                    m.mul(den, _zten, tmp);
+                    m.add(tmp, m.mk_z(str[0] - '0'), den);
+                    if (!is_rat)
+                        m.mul(tmp2, _zten, tmp2);
+                }
+                ++str;
+            }
+        }
+        unsigned long long exp = 0;
+        bool exp_sign = false;
+        if (str[0] == 'e' || str[0] == 'E') {
+            if (is_rat)
+                throw default_exception("mixing rational/scientific notation");
+            ++str;
+            if (str[0] == '-') {
+                exp_sign = true;
+                ++str;
+            }
+            else if (str[0] == '+') {
+                ++str;
+            }
+            while (str[0]) {
+                if ('0' <= str[0] && str[0] <= '9')
+                    exp = (10 * exp) + (str[0] - '0');
+                else if ('/' == str[0])
+                    throw default_exception("mixing rational/scientific notation");
+                ++str;
+            }
+        }
+        if (!is_rat) {
+            if (exp > static_cast<unsigned long long>(UINT_MAX))
+                throw default_exception("exponent is too big");
+            m.set(a, num);
+            if (has_den) {
+                _scoped_numeral<mpq_manager<SYNCH>> b(m);
+                m.set(b, den, tmp2);
+                m.add(a, b, a);
+            }
+            if (exp > 0) {
+                _scoped_numeral<mpq_manager<SYNCH>> _exp(m);
+                _scoped_numeral<mpq_manager<SYNCH>> _qten(m);
+                _qten = 10;
+                m.power(_qten, static_cast<unsigned>(exp), _exp);
+                if (exp_sign)
+                    m.div(a, _exp, a);
+                else
+                    m.mul(a, _exp, a);
+            }
+        }
+        else {
+            if (m.is_zero(den))
+                throw default_exception("division by zero");
+            m.set(a, num, den);
+        }
+    }
+    else {
+        m.set(a, num);
+    }
+    if (sign)
+        m.neg(a);
+}
+
+template<bool SYNCH>
+static void tst_mpq_from_string_impl() {
+    mpq_manager<SYNCH> m;
+    _scoped_numeral<mpq_manager<SYNCH>> got(m), ref(m);
+    auto check = [&](char const * s) {
+        m.reset(got);
+        m.set(got, s);
+        mpq_set_str_reference(m, ref, s);
+        ENSURE(m.eq(got, ref));
+        // Also overwrite an existing non-integer big mpq.
+        m.set(got, "123456789012345678901/987654321098765432103");
+        m.set(got, s);
+        ENSURE(m.eq(got, ref));
+    };
+
+    char const * cases[] = {
+        "", "   ", "-", "0", "-0", "0.0", "-0.0", "0.000000000000000000000",
+        "1.", "-1.", ".5", "-.5", "  -  .5", "0000000000000000000005",
+        "1.0000000000000000000000000",
+        "0.000000000000000000005", "-0.000000000000000000005",
+        "1.000000000000000000005", "-1.000000000000000000005",
+        "123456789012345678.0000000005",
+        "1234567890123456789.0000000000005",
+        "123.456.789", "123.456/789", "1/2/3", "123/-456",
+        "   -123 / 456 ", "0/5", "-0/5",
+        "1e0", "0e0", "5e2", "-5e2", "5e-2", "1.5e2", "-1.2e-3", "1.2E+18",
+        "0.0005e25", "1e2e3", "123456789012345678901234567890.123456789e-20",
+        "2147483647/2147483648", "-2147483648/2147483647",
+        "999999999999999999.999999999999999999",
+        "1000000000000000000.000000000000000001",
+        "0.000000000000000000016",
+        "0.00000000000000000000625",
+        "0.00000000000000000001048576",
+        "0.00000000000000000095367431640625",
+        "12345678901234567890.0000000000000000002",
+        "12345678901234567890.0000000000000000005",
+        "12345678901234567890.0000000000000000007"
+    };
+    for (char const * s : cases)
+        check(s);
+
+    std::mt19937 rng(1337);
+    auto rand_digits = [&](unsigned len) {
+        std::string s;
+        s.reserve(len);
+        for (unsigned i = 0; i < len; ++i)
+            s.push_back(static_cast<char>('0' + (rng() % 10)));
+        if (!s.empty() && s[0] == '0')
+            s[0] = static_cast<char>('1' + (rng() % 9));
+        return s;
+    };
+
+    for (unsigned len : {1u, 9u, 10u, 18u, 19u, 36u, 100u, 250u}) {
+        std::string a_str = rand_digits(len);
+        std::string b_str = rand_digits(len);
+        check(a_str.c_str());
+        check(("-" + a_str).c_str());
+        check((a_str + "/" + b_str).c_str());
+        check(("-" + a_str + "/" + b_str).c_str());
+        check((a_str + "." + b_str).c_str());
+        check(("-" + a_str + "." + b_str).c_str());
+        check((a_str + "." + b_str + "00000").c_str());
+        check(("0.000" + b_str).c_str());
+    }
+
+    auto check_throws = [&](char const * s, char const * expected_substr) {
+        bool caught = false;
+        try {
+            m.set(got, s);
+        }
+        catch (z3_exception const & ex) {
+            caught = std::string(ex.what()).find(expected_substr) != std::string::npos;
+        }
+        ENSURE(caught);
+    };
+    check_throws("1/0", "division by zero");
+    check_throws("5/", "division by zero");
+    check_throws("1/000", "division by zero");
+    check_throws("1/2e3", "mixing rational/scientific notation");
+    check_throws("1/0e3", "mixing rational/scientific notation");
+    check_throws("1e2/3", "mixing rational/scientific notation");
+    check_throws("1e99999999999", "exponent is too big");
+}
+
 void tst_mpq() {
 #ifndef SINGLE_THREAD
+    tst_mpq_from_string_impl<true>();
     tst_fused_addmul<true>();
     tst_small_arithmetic<true>();
 #endif
+    tst_mpq_from_string_impl<false>();
     tst_fused_addmul<false>();
     tst_small_arithmetic<false>();
     tst_prev_power_2();

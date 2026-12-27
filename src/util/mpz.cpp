@@ -328,27 +328,133 @@ void mpz_manager<SYNCH>::set(mpz_cell& src, mpz & a, int sign, unsigned sz) {
 #endif
 
 
+static constexpr uint32_t k_mpz_pow10_u32[10] = {
+    1u, 10u, 100u, 1000u, 10000u,
+    100000u, 1000000u, 10000000u, 100000000u, 1000000000u
+};
+
+template<bool SYNCH>
+static void set_big_decimal(mpz_manager<SYNCH> & m, mpz & a, uint64_t acc64, char const * str, bool sign) {
+#ifndef _MP_GMP
+    if constexpr (sizeof(digit_t) == 4) {
+        buffer<digit_t, false, 64> limbs;
+        limbs.push_back(static_cast<digit_t>(acc64));
+        limbs.push_back(static_cast<digit_t>(acc64 >> 32));
+        while (*str) {
+            uint32_t chunk = 0;
+            unsigned k = 0;
+            while (*str && k < 9) {
+                unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*str) - static_cast<unsigned char>('0'));
+                if (d <= 9) {
+                    chunk = chunk * 10u + d;
+                    ++k;
+                }
+                ++str;
+            }
+            if (k == 0)
+                break;
+            uint64_t mult = k_mpz_pow10_u32[k];
+            uint64_t carry = chunk;
+            digit_t * data = limbs.data();
+            unsigned sz = limbs.size();
+            for (unsigned j = 0; j < sz; ++j) {
+                uint64_t prod = static_cast<uint64_t>(data[j]) * mult + carry;
+                data[j] = static_cast<digit_t>(prod);
+                carry = prod >> 32;
+            }
+            if (carry != 0)
+                limbs.push_back(static_cast<digit_t>(carry));
+        }
+        m.set_digits(a, limbs.size(), limbs.data());
+        if (sign)
+            m.neg(a);
+        return;
+    }
+    else
+#endif
+    {
+        m.set(a, static_cast<int64_t>(acc64));
+        mpz tmp;
+        while (*str) {
+            uint32_t chunk = 0;
+            unsigned k = 0;
+            while (*str && k < 9) {
+                unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*str) - static_cast<unsigned char>('0'));
+                if (d <= 9) {
+                    chunk = chunk * 10u + d;
+                    ++k;
+                }
+                ++str;
+            }
+            if (k == 0)
+                break;
+            mpz mult(static_cast<int>(k_mpz_pow10_u32[k]));
+            mpz addend(static_cast<int>(chunk));
+            m.mul(a, mult, tmp);
+            m.add(tmp, addend, a);
+        }
+        m.del(tmp);
+        if (sign)
+            m.neg(a);
+    }
+}
+
 template<bool SYNCH>
 void mpz_manager<SYNCH>::set(mpz & a, char const * val) {
-    set(a, 0);
-    mpz ten(10);
-    mpz tmp;
     char const * str = val;
     bool sign = false;
-    while (str[0] == ' ') ++str;
-    if (str[0] == '-') 
+    while (*str == ' ') ++str;
+    if (*str == '-') {
         sign = true;
-    while (str[0]) {
-        if ('0' <= str[0] && str[0] <= '9') {
-            SASSERT(str[0] - '0' <= 9);
-            mul(a, ten, tmp);
-            add(tmp, mk_z(str[0] - '0'), a); 
+        ++str;
+    }
+    // Skip leading zeros and non-digits before the first significant digit.
+    while (*str && !('1' <= *str && *str <= '9'))
+        ++str;
+    if (!*str) {
+        set(a, 0);
+        return;
+    }
+
+    // Fast path 1: <= 9 significant digits fit in signed 32-bit int.
+    uint32_t acc32 = static_cast<uint32_t>(*str - '0');
+    ++str;
+    unsigned ndigits = 1;
+    while (*str) {
+        unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*str) - static_cast<unsigned char>('0'));
+        if (d <= 9) {
+            if (ndigits == 9)
+                break;
+            acc32 = acc32 * 10u + d;
+            ++ndigits;
         }
         ++str;
     }
-    del(tmp);
-    if (sign)
-        neg(a);
+    if (!*str) {
+        set(a, sign ? -static_cast<int>(acc32) : static_cast<int>(acc32));
+        return;
+    }
+
+    // Fast path 2: 10..18 significant digits fit in signed 64-bit int64_t.
+    uint64_t acc64 = static_cast<uint64_t>(acc32) * 10u + static_cast<uint64_t>(*str - '0');
+    ++str;
+    ndigits = 10;
+    while (*str) {
+        unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*str) - static_cast<unsigned char>('0'));
+        if (d <= 9) {
+            if (ndigits == 18)
+                break;
+            acc64 = acc64 * 10u + d;
+            ++ndigits;
+        }
+        ++str;
+    }
+    if (!*str) {
+        set(a, sign ? -static_cast<int64_t>(acc64) : static_cast<int64_t>(acc64));
+        return;
+    }
+
+    set_big_decimal(*this, a, acc64, str, sign);
 }
 
 template<bool SYNCH>

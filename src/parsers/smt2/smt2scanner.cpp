@@ -18,8 +18,127 @@ Revision History:
 --*/
 #include "parsers/smt2/smt2scanner.h"
 #include "parsers/util/parser_params.hpp"
+#include "util/buffer.h"
+#include <climits>
 
 namespace smt2 {
+
+    static constexpr uint32_t k_smt2_pow10_u32[10] = {
+        1u, 10u, 100u, 1000u, 10000u,
+        100000u, 1000000u, 10000000u, 100000000u, 1000000000u
+    };
+
+    static constexpr uint64_t k_smt2_pow10_u64[19] = {
+        1ull,
+        10ull,
+        100ull,
+        1000ull,
+        10000ull,
+        100000ull,
+        1000000ull,
+        10000000ull,
+        100000000ull,
+        1000000000ull,
+        10000000000ull,
+        100000000000ull,
+        1000000000000ull,
+        10000000000000ull,
+        100000000000000ull,
+        1000000000000000ull,
+        10000000000000000ull,
+        100000000000000000ull,
+        1000000000000000000ull
+    };
+
+    static constexpr signed char k_hex_val[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+         0, 1, 2, 3, 4, 5, 6, 7, 8, 9,-1,-1,-1,-1,-1,-1,
+        -1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+
+    static void limbs_mul_add_pow10(buffer<unsigned, false, 64> & limbs, uint32_t mult, uint32_t addend) {
+        uint64_t factor = mult;
+        uint64_t carry = addend;
+        unsigned * data = limbs.data();
+        unsigned sz = limbs.size();
+        for (unsigned j = 0; j < sz; ++j) {
+            uint64_t prod = static_cast<uint64_t>(data[j]) * factor + carry;
+            data[j] = static_cast<unsigned>(prod);
+            carry = prod >> 32;
+        }
+        if (carry != 0)
+            limbs.push_back(static_cast<unsigned>(carry));
+    }
+
+    static rational pow10_rational(unsigned n) {
+        if (n <= 18)
+            return rational(static_cast<int64_t>(k_smt2_pow10_u64[n]));
+        constexpr unsigned k_chunk = 18;
+        rational base(static_cast<int64_t>(k_smt2_pow10_u64[k_chunk]));
+        unsigned q = n / k_chunk;
+        unsigned r = n % k_chunk;
+        rational res;
+        if (q <= (1u << 20)) {
+            res = power(base, q);
+        }
+        else {
+            res = rational::one();
+            rational p = base;
+            while (q > 0) {
+                if (q & 1u)
+                    res *= p;
+                q >>= 1;
+                if (q > 0)
+                    p *= p;
+            }
+        }
+        if (r > 0)
+            res *= rational(static_cast<int64_t>(k_smt2_pow10_u64[r]));
+        return res;
+    }
+
+    static void set_bv_from_u64_words(rational & dst, uint64_t const * words, unsigned num_words,
+                                      uint64_t tail, unsigned tail_bits) {
+        SASSERT(tail_bits < 64);
+        buffer<unsigned, false, 64> limbs;
+        if (tail_bits == 0) {
+            for (unsigned i = num_words; i > 0; --i) {
+                uint64_t cur = words[i - 1];
+                limbs.push_back(static_cast<unsigned>(cur));
+                limbs.push_back(static_cast<unsigned>(cur >> 32));
+            }
+        }
+        else {
+            unsigned rshift = 64u - tail_bits;
+            uint64_t lo = tail;
+            for (unsigned i = num_words; i > 0; --i) {
+                uint64_t cur = words[i - 1];
+                uint64_t out = lo | (cur << tail_bits);
+                limbs.push_back(static_cast<unsigned>(out));
+                limbs.push_back(static_cast<unsigned>(out >> 32));
+                lo = cur >> rshift;
+            }
+            if (lo != 0) {
+                limbs.push_back(static_cast<unsigned>(lo));
+                if ((lo >> 32) != 0)
+                    limbs.push_back(static_cast<unsigned>(lo >> 32));
+            }
+        }
+        dst = rational(limbs.data(), limbs.size());
+    }
 
     void scanner::next() {
         if (m_cache_input)
@@ -147,17 +266,138 @@ namespace smt2 {
 
     scanner::token scanner::read_number() {
         SASSERT('0' <= curr() && curr() <= '9');
-        rational q(1);
-        m_number = rational(curr() - '0');
+        uint64_t acc = static_cast<uint64_t>(curr() - '0');
+        unsigned ndigits = (acc != 0) ? 1u : 0u;
         next();
+
+        // Fast path for integers with <= 18 significant digits.
+        while (!m_at_eof) {
+            char c = curr();
+            unsigned d = static_cast<unsigned>(static_cast<unsigned char>(c) - static_cast<unsigned char>('0'));
+            if (d <= 9) {
+                if (ndigits == 0) {
+                    if (d != 0) {
+                        acc = d;
+                        ndigits = 1;
+                    }
+                }
+                else if (ndigits < 18) {
+                    acc = acc * 10ull + d;
+                    ++ndigits;
+                }
+                else {
+                    break;
+                }
+                next();
+            }
+            else if (c == '.') {
+                break;
+            }
+            else {
+                m_number = static_cast<int64_t>(acc);
+                TRACE(scanner, tout << "new number: " << m_number << "\n";);
+                return INT_TOKEN;
+            }
+        }
+        if (m_at_eof) {
+            m_number = static_cast<int64_t>(acc);
+            TRACE(scanner, tout << "new number: " << m_number << "\n";);
+            return INT_TOKEN;
+        }
+
+        // General path: > 18 significant digits and/or decimal fraction.
         bool is_float = false;
+        bool big = false;
+        buffer<unsigned, false, 64> limbs;
+        uint32_t chunk = 0;
+        unsigned chunk_len = 0;
+        unsigned frac_digits = 0;
+        unsigned pending_zeros = 0;
+
+        auto promote = [&]() {
+            SASSERT(!big && ndigits == 18);
+            big = true;
+            limbs.push_back(static_cast<unsigned>(acc));
+            limbs.push_back(static_cast<unsigned>(acc >> 32));
+        };
+
+        auto push_digit = [&](unsigned d) {
+            if (!big) {
+                if (ndigits == 0) {
+                    if (d == 0)
+                        return;
+                    acc = d;
+                    ndigits = 1;
+                    return;
+                }
+                if (ndigits < 18) {
+                    acc = acc * 10ull + d;
+                    ++ndigits;
+                    return;
+                }
+                promote();
+                chunk = d;
+                chunk_len = 1;
+                return;
+            }
+            chunk = chunk * 10u + d;
+            ++chunk_len;
+            if (chunk_len == 9) {
+                limbs_mul_add_pow10(limbs, k_smt2_pow10_u32[9], chunk);
+                chunk = 0;
+                chunk_len = 0;
+            }
+        };
+
+        auto flush_zeros = [&](unsigned z) {
+            if (!big && ndigits == 0)
+                return;
+            while (!big && z > 0) {
+                unsigned room = 18 - ndigits;
+                if (room == 0) {
+                    promote();
+                    break;
+                }
+                unsigned take = z < room ? z : room;
+                acc *= k_smt2_pow10_u64[take];
+                ndigits += take;
+                z -= take;
+            }
+            while (z > 0) {
+                unsigned room = 9 - chunk_len;
+                unsigned take = z < room ? z : room;
+                chunk *= k_smt2_pow10_u32[take];
+                chunk_len += take;
+                z -= take;
+                if (chunk_len == 9) {
+                    limbs_mul_add_pow10(limbs, k_smt2_pow10_u32[9], chunk);
+                    chunk = 0;
+                    chunk_len = 0;
+                }
+            }
+        };
 
         while (!m_at_eof) {
             char c = curr();
-            if ('0' <= c && c <= '9') {
-                m_number = rational(10)*m_number + rational(c - '0');
-                if (is_float)
-                    q *= rational(10);
+            unsigned d = static_cast<unsigned>(static_cast<unsigned char>(c) - static_cast<unsigned char>('0'));
+            if (d <= 9) {
+                if (is_float) {
+                    if (d == 0) {
+                        ++pending_zeros;
+                    }
+                    else {
+                        if (pending_zeros > 0) {
+                            flush_zeros(pending_zeros);
+                            frac_digits += pending_zeros;
+                            pending_zeros = 0;
+                        }
+                        push_digit(d);
+                        ++frac_digits;
+                    }
+                }
+                else {
+                    push_digit(d);
+                }
                 next();
             }
             else if (c == '.') {
@@ -170,8 +410,17 @@ namespace smt2 {
                 break;
             }
         }
-        if (is_float)
-            m_number /= q;
+
+        if (!big) {
+            m_number = static_cast<int64_t>(acc);
+        }
+        else {
+            if (chunk_len > 0)
+                limbs_mul_add_pow10(limbs, k_smt2_pow10_u32[chunk_len], chunk);
+            m_number = rational(limbs.data(), limbs.size());
+        }
+        if (frac_digits > 0)
+            m_number /= pow10_rational(frac_digits);
         TRACE(scanner, tout << "new number: " << m_number << "\n";);
         return is_float ? FLOAT_TOKEN : INT_TOKEN;
     }
@@ -230,46 +479,110 @@ namespace smt2 {
         }
         if (c == 'x') {
             next();
-            c = curr();
-            m_number  = rational(0);
             m_bv_size = 0;
-            while (true) {
-                if ('0' <= c && c <= '9') {
-                    m_number *= rational(16);
-                    m_number += rational(c - '0');
-                }
-                else if ('a' <= c && c <= 'f') {
-                    m_number *= rational(16);
-                    m_number += rational(10 + (c - 'a'));
-                }
-                else if ('A' <= c && c <= 'F') {
-                    m_number *= rational(16);
-                    m_number += rational(10 + (c - 'A'));
-                }
-                else {
-                    if (m_bv_size == 0)
-                        throw scanner_exception("invalid empty bit-vector literal", m_line, m_spos);
+            uint64_t acc = 0;
+            unsigned nibbles = 0;
+            while (!m_at_eof) {
+                int v = k_hex_val[static_cast<unsigned char>(curr())];
+                if (v < 0)
+                    break;
+                if (nibbles == 16) {
+                    buffer<uint64_t, false, 32> words;
+                    words.push_back(acc);
+                    uint64_t tail = static_cast<uint64_t>(v);
+                    unsigned tail_nibbles = 1;
+                    ++nibbles;
+                    next();
+                    while (!m_at_eof) {
+                        int v2 = k_hex_val[static_cast<unsigned char>(curr())];
+                        if (v2 < 0)
+                            break;
+                        if (tail_nibbles == 16) {
+                            words.push_back(tail);
+                            tail = 0;
+                            tail_nibbles = 0;
+                        }
+                        tail = (tail << 4) | static_cast<uint64_t>(v2);
+                        ++tail_nibbles;
+                        ++nibbles;
+                        next();
+                    }
+                    if (tail_nibbles == 16) {
+                        words.push_back(tail);
+                        tail = 0;
+                        tail_nibbles = 0;
+                    }
+                    m_bv_size = nibbles * 4;
+                    set_bv_from_u64_words(m_number, words.data(), words.size(), tail, tail_nibbles * 4);
                     return BV_TOKEN;
                 }
-                m_bv_size += 4;
+                acc = (acc << 4) | static_cast<uint64_t>(v);
+                ++nibbles;
                 next();
-                c = curr();
             }
+            if (nibbles == 0) {
+                m_number = rational(0);
+                throw scanner_exception("invalid empty bit-vector literal", m_line, m_spos);
+            }
+            m_bv_size = nibbles * 4;
+            if (acc <= static_cast<uint64_t>(INT64_MAX))
+                m_number = static_cast<int64_t>(acc);
+            else
+                m_number = rational(acc, rational::ui64());
+            return BV_TOKEN;
         }
         else if (c == 'b') {
             next();
-            c = curr();
-            m_number  = rational(0);
             m_bv_size = 0;
-            while (c == '0' || c == '1') {
-                m_number *= rational(2);
-                m_number += rational(c - '0');
-                m_bv_size++;
-                next();
+            uint64_t acc = 0;
+            unsigned bits = 0;
+            while (!m_at_eof) {
                 c = curr();
+                if (c != '0' && c != '1')
+                    break;
+                if (bits == 64) {
+                    buffer<uint64_t, false, 32> words;
+                    words.push_back(acc);
+                    uint64_t tail = static_cast<uint64_t>(c - '0');
+                    unsigned tail_bits = 1;
+                    ++bits;
+                    next();
+                    while (!m_at_eof) {
+                        c = curr();
+                        if (c != '0' && c != '1')
+                            break;
+                        if (tail_bits == 64) {
+                            words.push_back(tail);
+                            tail = 0;
+                            tail_bits = 0;
+                        }
+                        tail = (tail << 1) | static_cast<uint64_t>(c - '0');
+                        ++tail_bits;
+                        ++bits;
+                        next();
+                    }
+                    if (tail_bits == 64) {
+                        words.push_back(tail);
+                        tail = 0;
+                        tail_bits = 0;
+                    }
+                    m_bv_size = bits;
+                    set_bv_from_u64_words(m_number, words.data(), words.size(), tail, tail_bits);
+                    return BV_TOKEN;
+                }
+                acc = (acc << 1) | static_cast<uint64_t>(c - '0');
+                ++bits;
+                next();
             }
-            if (m_bv_size == 0)
+            if (bits == 0) {
+                m_number = rational(0);
                 throw scanner_exception("invalid empty bit-vector literal", m_line, m_spos);
+            }
+            m_bv_size = bits;
+            if (acc <= static_cast<uint64_t>(INT64_MAX))
+                m_number = static_cast<int64_t>(acc);
+            else
+                m_number = rational(acc, rational::ui64());
             return BV_TOKEN;
         }
         else if (c == '|') {

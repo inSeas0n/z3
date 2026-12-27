@@ -17,8 +17,10 @@ Revision History:
 
 --*/
 #include "util/mpq.h"
+#include "util/buffer.h"
 #include "util/warning.h"
 #include "util/z3_exception.h"
+#include <climits>
 #include <cstdlib>
 #include <numeric>
 
@@ -198,105 +200,368 @@ void mpq_manager<SYNCH>::display_decimal(std::ostream & out, mpq const & a, unsi
     del(ten); del(n1); del(d1); del(v1);
 }
 
+static constexpr uint32_t k_mpq_pow10_u32[10] = {
+    1u, 10u, 100u, 1000u, 10000u,
+    100000u, 1000000u, 10000000u, 100000000u, 1000000000u
+};
+
+static constexpr uint64_t k_mpq_pow10_u64[19] = {
+    1ull,
+    10ull,
+    100ull,
+    1000ull,
+    10000ull,
+    100000ull,
+    1000000ull,
+    10000000ull,
+    100000000ull,
+    1000000000ull,
+    10000000000ull,
+    100000000000ull,
+    1000000000000ull,
+    10000000000000ull,
+    100000000000000ull,
+    1000000000000000ull,
+    10000000000000000ull,
+    100000000000000000ull,
+    1000000000000000000ull
+};
+
+template<bool SYNCH>
+class decimal_mpz_builder {
+    mpz_manager<SYNCH> & m;
+    uint64_t m_acc = 0;
+    unsigned m_ndigits = 0;
+    bool m_big = false;
+    uint32_t m_chunk = 0;
+    unsigned m_chunk_len = 0;
+#ifndef _MP_GMP
+    buffer<digit_t, false, 64> m_limbs;
+#endif
+    mpz m_val;
+    mpz m_tmp;
+
+    void flush_chunk(uint32_t mult, uint32_t addend) {
+#ifndef _MP_GMP
+        if constexpr (sizeof(digit_t) == 4) {
+            uint64_t factor = mult;
+            uint64_t carry = addend;
+            digit_t * data = m_limbs.data();
+            unsigned sz = m_limbs.size();
+            for (unsigned j = 0; j < sz; ++j) {
+                uint64_t prod = static_cast<uint64_t>(data[j]) * factor + carry;
+                data[j] = static_cast<digit_t>(prod);
+                carry = prod >> 32;
+            }
+            if (carry != 0)
+                m_limbs.push_back(static_cast<digit_t>(carry));
+            return;
+        }
+        else
+#endif
+        {
+            mpz factor(static_cast<int>(mult));
+            mpz add_z(static_cast<int>(addend));
+            m.mul(m_val, factor, m_tmp);
+            m.add(m_tmp, add_z, m_val);
+        }
+    }
+
+    void promote_to_big() {
+        SASSERT(!m_big && m_ndigits == 18);
+        m_big = true;
+#ifndef _MP_GMP
+        if constexpr (sizeof(digit_t) == 4) {
+            m_limbs.push_back(static_cast<digit_t>(m_acc));
+            m_limbs.push_back(static_cast<digit_t>(m_acc >> 32));
+            return;
+        }
+        else
+#endif
+        {
+            m.set(m_val, static_cast<int64_t>(m_acc));
+        }
+    }
+
+public:
+    explicit decimal_mpz_builder(mpz_manager<SYNCH> & mgr) : m(mgr) {}
+    ~decimal_mpz_builder() {
+        m.del(m_val);
+        m.del(m_tmp);
+    }
+
+    void push_digit(unsigned d) {
+        SASSERT(d <= 9);
+        if (!m_big) {
+            if (m_ndigits == 0) {
+                if (d == 0)
+                    return;
+                m_acc = d;
+                m_ndigits = 1;
+                return;
+            }
+            if (m_ndigits < 18) {
+                m_acc = m_acc * 10ull + d;
+                ++m_ndigits;
+                return;
+            }
+            promote_to_big();
+            m_chunk = d;
+            m_chunk_len = 1;
+            return;
+        }
+        m_chunk = m_chunk * 10u + d;
+        ++m_chunk_len;
+        if (m_chunk_len == 9) {
+            flush_chunk(k_mpq_pow10_u32[9], m_chunk);
+            m_chunk = 0;
+            m_chunk_len = 0;
+        }
+    }
+
+    void push_zeros(unsigned z) {
+        if (!m_big && m_ndigits == 0)
+            return;
+        while (!m_big && z > 0) {
+            unsigned room = 18 - m_ndigits;
+            if (room == 0) {
+                promote_to_big();
+                break;
+            }
+            unsigned take = z < room ? z : room;
+            m_acc *= k_mpq_pow10_u64[take];
+            m_ndigits += take;
+            z -= take;
+        }
+        while (z > 0) {
+            unsigned room = 9 - m_chunk_len;
+            unsigned take = z < room ? z : room;
+            m_chunk *= k_mpq_pow10_u32[take];
+            m_chunk_len += take;
+            z -= take;
+            if (m_chunk_len == 9) {
+                flush_chunk(k_mpq_pow10_u32[9], m_chunk);
+                m_chunk = 0;
+                m_chunk_len = 0;
+            }
+        }
+    }
+
+    bool is_big() const { return m_big; }
+    uint64_t small_value() const { SASSERT(!m_big); return m_acc; }
+
+    void finish(mpz & dst, bool neg_sign) {
+        if (!m_big) {
+            if (m_ndigits == 0) {
+                m.set(dst, 0);
+            }
+            else {
+                m.set(dst, neg_sign ? -static_cast<int64_t>(m_acc) : static_cast<int64_t>(m_acc));
+            }
+            return;
+        }
+        if (m_chunk_len > 0) {
+            flush_chunk(k_mpq_pow10_u32[m_chunk_len], m_chunk);
+            m_chunk = 0;
+            m_chunk_len = 0;
+        }
+#ifndef _MP_GMP
+        if constexpr (sizeof(digit_t) == 4) {
+            m.set_digits(dst, m_limbs.size(), m_limbs.data());
+        }
+        else
+#endif
+        {
+            m.swap(dst, m_val);
+        }
+        if (neg_sign)
+            m.neg(dst);
+    }
+};
+
 template<bool SYNCH>
 void mpq_manager<SYNCH>::set(mpq & a, char const * val) {
-    reset(a.m_num);
-    _scoped_numeral<mpz_manager<SYNCH>> _zten(*this);
-    _scoped_numeral<mpz_manager<SYNCH>> tmp(*this);
-    set(_zten, 10);
     char const * str = val;
     bool sign = false;
-    while (str[0] == ' ') ++str;
-    if (str[0] == '-') 
+    while (*str == ' ') ++str;
+    if (*str == '-') {
         sign = true;
-    while (str[0] && (str[0] != '/') && (str[0] != '.') && (str[0] != 'e') && (str[0] != 'E')) {
-        if ('0' <= str[0] && str[0] <= '9') {
-            SASSERT(str[0] - '0' <= 9);
-            mul(a.m_num, _zten, tmp);
-            add(tmp, this->mk_z(str[0] - '0'), a.m_num); 
-        }
         ++str;
     }
-    TRACE(mpq_set, tout << "[before] a: " << to_string(a) << "\n";);
-    if (str[0] == '/' || str[0] == '.' || str[0] == 'e' || str[0] == 'E') {
-        bool is_rat = str[0] == '/';
-        _scoped_numeral<mpz_manager<SYNCH> > tmp2(*this);
-        set(tmp2, 1);
-        bool has_den = false;
-        if (str[0] == '/' || str[0] == '.') {
-            has_den  = true;
+
+    decimal_mpz_builder<SYNCH> num_builder(*this);
+    while (*str && *str != '/' && *str != '.' && *str != 'e' && *str != 'E') {
+        unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*str) - static_cast<unsigned char>('0'));
+        if (d <= 9)
+            num_builder.push_digit(d);
+        ++str;
+    }
+
+    if (!*str) {
+        num_builder.finish(a.m_num, sign);
+        reset_denominator(a);
+        return;
+    }
+
+    if (*str == '/') {
+        num_builder.finish(a.m_num, false);
+        ++str;
+        decimal_mpz_builder<SYNCH> den_builder(*this);
+        while (*str && *str != 'e' && *str != 'E') {
+            unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*str) - static_cast<unsigned char>('0'));
+            if (d <= 9)
+                den_builder.push_digit(d);
             ++str;
-            reset(a.m_den);
-            while (str[0] && (str[0] != 'e') && (str[0] != 'E')) {
-                if ('0' <= str[0] && str[0] <= '9') {
-                    mul(a.m_den, _zten, tmp);
-                    add(tmp, this->mk_z(str[0] - '0'), a.m_den); 
-                    if (!is_rat) 
-                        mul(tmp2, _zten, tmp2);
+        }
+        if (*str == 'e' || *str == 'E')
+            throw default_exception("mixing rational/scientific notation");
+        den_builder.finish(a.m_den, false);
+        if (is_zero(a.m_den))
+            throw default_exception("division by zero");
+        if (sign)
+            neg(a.m_num);
+        normalize(a);
+        return;
+    }
+
+    // Decimal ('.') and/or scientific ('e'/'E') notation.
+    unsigned frac_digits = 0;
+    unsigned last_digit = 0;
+    if (*str == '.') {
+        ++str;
+        unsigned pending_zeros = 0;
+        while (*str && *str != 'e' && *str != 'E') {
+            unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*str) - static_cast<unsigned char>('0'));
+            if (d == 0) {
+                ++pending_zeros;
+            }
+            else if (d <= 9) {
+                if (pending_zeros > 0) {
+                    num_builder.push_zeros(pending_zeros);
+                    frac_digits += pending_zeros;
+                    pending_zeros = 0;
                 }
-                ++str;
+                num_builder.push_digit(d);
+                last_digit = d;
+                ++frac_digits;
+            }
+            ++str;
+        }
+    }
+
+    if (frac_digits == 0) {
+        num_builder.finish(a.m_num, false);
+        reset_denominator(a);
+    }
+    else if (!num_builder.is_big() && frac_digits <= 18) {
+        // Fast exact 64-bit reduction: both numerator and 10^frac_digits fit in [1, 10^18].
+        uint64_t num64 = num_builder.small_value();
+        uint64_t den64 = k_mpq_pow10_u64[frac_digits];
+        if ((last_digit & 1u) == 0 || last_digit == 5u) {
+            uint64_t g = std::gcd(num64, den64);
+            num64 /= g;
+            den64 /= g;
+        }
+        set(a.m_num, static_cast<int64_t>(num64));
+        set(a.m_den, static_cast<int64_t>(den64));
+    }
+    else {
+        // Exact 2^t / 5^t reduction against 10^frac_digits = 2^frac_digits * 5^frac_digits.
+        // Because trailing fractional zeros were stripped, last_digit in {1..9}, so 10 does not divide a.m_num.
+        num_builder.finish(a.m_num, false);
+        if ((last_digit & 1u) != 0 && last_digit != 5u) {
+            // Coprime to both 2 and 5 => gcd(a.m_num, 10^frac_digits) == 1.
+            if (frac_digits <= 18) {
+                set(a.m_den, static_cast<int64_t>(k_mpq_pow10_u64[frac_digits]));
+            }
+            else {
+                mpz ten(10);
+                mpz_manager<SYNCH>::power(ten, frac_digits, a.m_den);
             }
         }
-        unsigned long long exp = 0;
-        bool exp_sign = false;
-        if (str[0] == 'e' || str[0] == 'E') {
-            if (is_rat)
-                throw default_exception("mixing rational/scientific notation");
-            ++str;
-            if (str[0] == '-') {
-                exp_sign = true;
-                ++str;
+        else if ((last_digit & 1u) == 0) {
+            // Even and not divisible by 5 => gcd(a.m_num, 10^frac_digits) == 2^p2.
+            unsigned tz = this->power_of_two_multiple(a.m_num);
+            unsigned p2 = tz < frac_digits ? tz : frac_digits;
+            SASSERT(p2 >= 1);
+            mpz_manager<SYNCH>::machine_div2k(a.m_num, p2);
+            if (frac_digits <= 18) {
+                set(a.m_den, static_cast<int64_t>(k_mpq_pow10_u64[frac_digits] >> p2));
             }
-            else if (str[0] == '+') {
-                exp_sign = false;
-                ++str;
-            }
-            while (str[0]) {
-                if ('0' <= str[0] && str[0] <= '9') {
-                    SASSERT(str[0] - '0' <= 9);
-                    exp = (10*exp) + (str[0] - '0');
-                }
-                else if ('/' == str[0]) {
-                    throw default_exception("mixing rational/scientific notation");
-                }
-                TRACE(mpq_set, tout << "[exp]: " << exp << ", str[0]: " << (str[0] - '0') << std::endl;);
-                ++str;
-            }
-        }
-        if (!is_rat) {
-            // a <- a.m_num + a.m_den/tmp2
-            if (exp > static_cast<unsigned long long>(UINT_MAX))
-                throw default_exception("exponent is too big");
-            _scoped_numeral<mpq_manager<SYNCH>> b(*this);
-            if (has_den) {
-                set(b, a.m_den, tmp2);
-                set(a.m_den, 1);
-                add(a, b, a);
-            }
-            if (exp > 0) {
-                _scoped_numeral<mpq_manager<SYNCH>> _exp(*this);
-                _scoped_numeral<mpq_manager<SYNCH>> _qten(*this);
-                _qten = 10;
-                power(_qten, static_cast<unsigned>(exp), _exp);
-                TRACE(mpq_set, tout << "a: " << to_string(a) << ", exp_sign:" << exp_sign << ", exp: " << exp << " " << to_string(_exp) << std::endl;);
-                if (exp_sign)
-                    div(a, _exp, a);
-                else
-                    mul(a, _exp, a);
+            else {
+                mpz five(5);
+                mpz_manager<SYNCH>::power(five, frac_digits, a.m_den);
+                if (frac_digits > p2)
+                    mpz_manager<SYNCH>::mul2k(a.m_den, frac_digits - p2);
             }
         }
         else {
-            // rational case
-            if (is_zero(a.m_den))
-                throw default_exception("division by zero");
+            // Ends in 5 (odd) => gcd(a.m_num, 10^frac_digits) == 5^p5.
+            SASSERT(last_digit == 5u);
+            unsigned p5 = 0;
+            mpz five(5), q, r;
+            while (p5 < frac_digits) {
+                this->machine_div_rem(a.m_num, five, q, r);
+                if (!is_zero(r))
+                    break;
+                this->swap(a.m_num, q);
+                ++p5;
+            }
+            del(q);
+            del(r);
+            SASSERT(p5 >= 1);
+            if (frac_digits == p5) {
+                mpz two(2);
+                mpz_manager<SYNCH>::power(two, frac_digits, a.m_den);
+            }
+            else {
+                mpz_manager<SYNCH>::power(five, frac_digits - p5, a.m_den);
+                mpz_manager<SYNCH>::mul2k(a.m_den, frac_digits);
+            }
         }
     }
-    else {
-        reset_denominator(a);
+    TRACE(mpq_set, tout << "[before] a: " << to_string(a) << "\n";);
+
+    if (*str == 'e' || *str == 'E') {
+        unsigned long long exp = 0;
+        bool exp_sign = false;
+        ++str;
+        if (*str == '-') {
+            exp_sign = true;
+            ++str;
+        }
+        else if (*str == '+') {
+            exp_sign = false;
+            ++str;
+        }
+        while (*str) {
+            if ('0' <= *str && *str <= '9') {
+                SASSERT(*str - '0' <= 9);
+                exp = (10 * exp) + static_cast<unsigned long long>(*str - '0');
+            }
+            else if ('/' == *str) {
+                throw default_exception("mixing rational/scientific notation");
+            }
+            TRACE(mpq_set, tout << "[exp]: " << exp << ", str[0]: " << (*str - '0') << std::endl;);
+            ++str;
+        }
+        if (exp > static_cast<unsigned long long>(UINT_MAX))
+            throw default_exception("exponent is too big");
+        if (exp > 0) {
+            _scoped_numeral<mpq_manager<SYNCH>> _exp(*this);
+            _scoped_numeral<mpq_manager<SYNCH>> _qten(*this);
+            _qten = 10;
+            power(_qten, static_cast<unsigned>(exp), _exp);
+            TRACE(mpq_set, tout << "a: " << to_string(a) << ", exp_sign:" << exp_sign << ", exp: " << exp << " " << to_string(_exp) << std::endl;);
+            if (exp_sign)
+                div(a, _exp, a);
+            else
+                mul(a, _exp, a);
+        }
     }
+
     if (sign)
         neg(a.m_num);
-    normalize(a);
 }
 
 template<bool SYNCH>

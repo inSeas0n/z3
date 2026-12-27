@@ -585,7 +585,113 @@ static void tst_mpn_mul() {
     ENSURE(zero_top > 0);
 }
 
+template<bool SYNCH>
+static void mpz_set_str_reference(mpz_manager<SYNCH> & m, mpz & a, char const * val) {
+    m.set(a, 0);
+    mpz ten(10);
+    mpz tmp;
+    char const * str = val;
+    bool sign = false;
+    while (str[0] == ' ') ++str;
+    if (str[0] == '-')
+        sign = true;
+    while (str[0]) {
+        if ('0' <= str[0] && str[0] <= '9') {
+            m.mul(a, ten, tmp);
+            m.add(tmp, m.mk_z(str[0] - '0'), a);
+        }
+        ++str;
+    }
+    m.del(tmp);
+    if (sign)
+        m.neg(a);
+}
+
+template<bool SYNCH>
+static void tst_mpz_from_string_impl() {
+    mpz_manager<SYNCH> m;
+    _scoped_numeral<mpz_manager<SYNCH>> got(m), ref(m);
+    auto check = [&](char const * s) {
+        // Check into a fresh numeral.
+        m.reset(got);
+        m.set(got, s);
+        mpz_set_str_reference(m, ref, s);
+        ENSURE(m.eq(got, ref));
+        ENSURE(m.hash(got) == m.hash(ref));
+        // Check overwriting an already-big numeral.
+        m.set(got, "9999999999999999999999999999999999999999");
+        m.set(got, s);
+        ENSURE(m.eq(got, ref));
+        ENSURE(m.hash(got) == m.hash(ref));
+    };
+
+    char const * edges[] = {
+        "", " ", "   ", "-", "  -", "  -   ", "+", "+42",
+        "0", "-0", "00000", "-00000", "   00000000000000000000000000",
+        "   -00000000000000000000000000",
+        "00000000000000000000000005", "-00000000000000000000000005",
+        "1", "-1", "9", "-9", "10", "-10", "999999999", "-999999999",
+        "1000000000", "-1000000000",
+        "2147483647", "-2147483647", "2147483648", "-2147483648",
+        "2147483649", "-2147483649", "4294967295", "-4294967295",
+        "4294967296", "-4294967296",
+        "999999999999999999", "-999999999999999999",
+        "1000000000000000000", "-1000000000000000000",
+        "9223372036854775807", "-9223372036854775807",
+        "9223372036854775808", "-9223372036854775808",
+        "18446744073709551615", "-18446744073709551615",
+        "18446744073709551616", "-18446744073709551616",
+        "  123 456_789  ", "  -123abc456def789xyz",
+        " -123456789 012345678 901234567 890123456 ",
+        "123-456", "a-123", "123456789abc", "123456789012345678xyz",
+        "1234567890123456789xyz",
+        "1000000000000000000000000000", "-1000000000000000000000000000"
+    };
+    for (char const * s : edges)
+        check(s);
+
+    // Every digit count 1..40, plus larger sizes crossing 64-limb stack limit up to 4096 digits.
+    std::mt19937 rng(42);
+    unsigned lengths[] = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        26, 27, 28, 35, 36, 37, 50, 100, 200, 600, 616, 625, 1000, 2048, 4096
+    };
+    for (unsigned len : lengths) {
+        for (int trial = 0; trial < (len <= 100 ? 4 : 2); ++trial) {
+            std::string s;
+            s.reserve(len + 8);
+            if (trial & 1) s.append("  ");
+            if (trial == 1 || trial == 3) s.push_back('-');
+            if (trial == 2) s.append("0000");
+            for (unsigned i = 0; i < len; ++i) {
+                char d = (i == 0) ? static_cast<char>('1' + (rng() % 9)) : static_cast<char>('0' + (rng() % 10));
+                if (trial == 3 && (len <= 200) && (i % 13 == 5))
+                    s.push_back('_');
+                s.push_back(d);
+            }
+            check(s.c_str());
+        }
+    }
+    // All-9s stress cases around chunk and limb boundaries.
+    for (unsigned len : {9u, 10u, 18u, 19u, 27u, 28u, 64u, 620u, 1000u}) {
+        std::string nines(len, '9');
+        check(nines.c_str());
+        std::string neg_nines = "-" + nines;
+        check(neg_nines.c_str());
+        std::string pow10 = "1" + std::string(len, '0');
+        check(pow10.c_str());
+    }
+}
+
+static void tst_mpz_from_string() {
+#ifndef SINGLE_THREAD
+    tst_mpz_from_string_impl<true>();
+#endif
+    tst_mpz_from_string_impl<false>();
+}
+
 void tst_mpz() {
+    tst_mpz_from_string();
     tst_mpn_mul();
     tst_hash_small_big_bug();
     disable_trace("mpz");
